@@ -1,0 +1,9 @@
+ALTER TABLE "VouchagramOrder" ADD COLUMN IF NOT EXISTS "retryCount" INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS "VouchagramBrandCache" (
+  "id" TEXT NOT NULL DEFAULT 'catalogue',
+  "items" JSONB NOT NULL,
+  "fetchedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" TIMESTAMP(3) NOT NULL,
+  CONSTRAINT "VouchagramBrandCache_pkey" PRIMARY KEY ("id")
+);

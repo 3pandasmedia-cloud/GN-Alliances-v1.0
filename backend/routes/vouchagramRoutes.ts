@@ -1,0 +1,24 @@
+import { Router } from "express";
+import { checkStatus, createOrder, getBrand, getBrands, getLogs, getOrders, getSettings, getStatus, getStock, getStoreList, getVoucherDetails, resendVoucherEmail, testAuthentication, updateSettings } from "../controllers/vouchagramController";
+import { verifyToken } from "../middleware/authMiddleware";
+import { allowRoles } from "../middleware/roleMiddleware";
+import { requireEntityOwner } from "../middleware/entityPermissions";
+
+const router = Router();
+router.use(verifyToken, allowRoles("super-admin", "admin"));
+router.get("/brands", getBrands);
+router.get("/brands/:code", getBrand);
+router.post("/stock", getStock);
+router.get("/stores", getStoreList);
+router.post("/orders", createOrder);
+router.get("/orders", getOrders);
+router.post("/orders/:externalOrderId/check-status", checkStatus);
+router.get("/orders/:id/voucher", getVoucherDetails);
+router.post("/orders/:id/send-email", resendVoucherEmail);
+router.use(requireEntityOwner);
+router.get("/settings", getSettings);
+router.put("/settings", updateSettings);
+router.get("/status", getStatus);
+router.get("/logs", getLogs);
+router.post("/test/authentication", testAuthentication);
+export default router;

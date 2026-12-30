@@ -1,0 +1,1 @@
+ALTER TABLE "VouchagramApiConfig" ADD COLUMN IF NOT EXISTS "logo" TEXT;

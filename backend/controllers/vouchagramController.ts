@@ -1,0 +1,81 @@
+import { Response } from "express";
+import prisma from "../config/prisma";
+import { AuthRequest } from "../middleware/authMiddleware";
+import { apiRequest, connectionMessage, defaults, encryptPayload, encryptSecret, getToken, message, publicConfig, pullVoucherWithRetry, validBase } from "../services/vouchagramService";
+import { canDeliverByEmail, safeOrder, sendVoucherEmail, voucherDetails } from "../services/vouchagramDeliveryService";
+import { emailPattern } from "../services/emailService";
+
+const config = async () => (await (prisma as any).vouchagramApiConfig.findFirst({ orderBy: { createdAt: "asc" } })) || (prisma as any).vouchagramApiConfig.create({ data: defaults });
+const writeLog = (req: AuthRequest, apiName: string, setting: any, result: any) => (prisma as any).vouchagramApiTestLog.create({ data: { apiName, environment: setting.environment, status: result.ok ? "SUCCESS" : "FAILED", httpStatus: result.httpStatus, responseTimeMs: result.responseTimeMs, message: message(result.message), createdById: req.user?.id } });
+const configured = (setting: any) => setting.enabled && setting.username && setting.passwordEncrypted && setting.providerKeyEncrypted && setting.providerIvEncrypted;
+const statusFrom = (value: any) => String(value?.ResultType || value?.resultType || value?.status || "PENDING").toUpperCase();
+const vouchersFrom = (value: any) => Array.isArray(value?.PullVouchers) ? value.PullVouchers.flatMap((item: any) => item?.Vouchers || []) : [];
+const voucherGuid = (value: any) => vouchersFrom(value).map((item: any) => item?.VoucherGuid).find(Boolean);
+const brandName = (value: any) => Array.isArray(value) ? value[0]?.BrandName : value?.BrandName;
+
+export const getSettings = async (_: AuthRequest, res: Response) => { try { res.json(publicConfig(await config())); } catch { res.status(500).json({ message: "Unable to load GYFTR settings." }); } };
+
+export const updateSettings = async (req: AuthRequest, res: Response) => {
+  try {
+    const current = await config(); const body = req.body || {};
+    if (body.logo != null && (typeof body.logo !== "string" || (body.logo !== "" && !/^\/uploads\/merchants\/[^/\\\\]+$/.test(body.logo)))) return res.status(400).json({ message: "Upload a valid merchant logo." });
+    if (!['sandbox', 'production'].includes(body.environment) || typeof body.integrationName !== 'string' || !body.integrationName.trim() || !validBase(body.baseUrl) || !Number.isInteger(body.requestTimeoutMs) || body.requestTimeoutMs < 1000 || body.requestTimeoutMs > 120000) return res.status(400).json({ message: "Please provide valid GYFTR settings." });
+    const secure = (field: string, existing: string | null) => typeof body[field] === 'string' && body[field] ? encryptSecret(body[field].trim()) : existing;
+    const updated = await (prisma as any).vouchagramApiConfig.update({ where: { id: current.id }, data: {
+      integrationName: body.integrationName.trim(), logo: body.logo === undefined ? current.logo : body.logo || null, enabled: Boolean(body.enabled), environment: body.environment, baseUrl: body.baseUrl.trim().replace(/\/$/, ''), username: typeof body.username === 'string' ? body.username.trim() || null : current.username,
+      passwordEncrypted: secure('password', current.passwordEncrypted), providerKeyEncrypted: secure('providerKey', current.providerKeyEncrypted), providerIvEncrypted: secure('providerIv', current.providerIvEncrypted), requestTimeoutMs: body.requestTimeoutMs, updatedById: req.user?.id,
+    } });
+    await writeLog(req, 'Configuration', updated, { ok: true, message: 'GYFTR settings saved' });
+    res.json(publicConfig(updated));
+  } catch (error) { res.status(500).json({ message: error instanceof Error && error.message === 'Encryption unavailable' ? 'Set VOUCHAGRAM_ENCRYPTION_KEY before saving provider credentials.' : 'Unable to save GYFTR settings.' }); }
+};
+
+export const getStatus = async (_: AuthRequest, res: Response) => { try { const setting = await config(); const logs = await (prisma as any).vouchagramApiTestLog.findMany({ take: 20, orderBy: { createdAt: 'desc' } }); const last = logs.find((item: any) => item.status === 'SUCCESS'); res.json({ status: !configured(setting) ? 'CONFIGURATION_REQUIRED' : logs[0]?.status === 'FAILED' ? 'AUTHENTICATION_FAILED' : last ? 'CONNECTED' : 'UNKNOWN', environment: setting.environment, enabled: setting.enabled, lastSuccessfulCheck: last?.createdAt || null, lastHealthCheck: logs[0]?.createdAt || null, recentActivity: logs.slice(0, 5) }); } catch { res.status(500).json({ message: 'Unable to load GYFTR status.' }); } };
+export const getLogs = async (_: AuthRequest, res: Response) => { try { res.json({ items: await (prisma as any).vouchagramApiTestLog.findMany({ take: 50, orderBy: { createdAt: 'desc' } }) }); } catch { res.status(500).json({ message: 'Unable to load GYFTR activity.' }); } };
+
+export const testAuthentication = async (req: AuthRequest, res: Response) => { const began = Date.now(); const setting = await config(); try { await getToken(setting); const result = { ok: true, httpStatus: 200, responseTimeMs: Date.now() - began, message: 'API working' }; await writeLog(req, 'Authentication', setting, result); res.json(result); } catch (error) { const result = { ok: false, responseTimeMs: Date.now() - began, message: connectionMessage(error) }; await writeLog(req, 'Authentication', setting, result); res.status(502).json(result); } };
+
+export const getBrands = async (_: AuthRequest, res: Response) => { const setting = await config(); if (!configured(setting)) return res.status(400).json({ message: 'Enable and configure GYFTR before loading brands.' }); try { const cached = await (prisma as any).vouchagramBrandCache.findUnique({ where: { id: 'catalogue' } }); const twelveHours = 12 * 60 * 60 * 1000; if (cached && Date.now() - new Date(cached.fetchedAt).getTime() < twelveHours) return res.json({ items: cached.items, fetchedAt: cached.fetchedAt, cached: true }); const { data } = await apiRequest(setting, '/API/v1/getbrands', { BrandProductCode: '' }); const items = Array.isArray(data) ? data : []; const saved = await (prisma as any).vouchagramBrandCache.upsert({ where: { id: 'catalogue' }, create: { id: 'catalogue', items, fetchedAt: new Date() }, update: { items, fetchedAt: new Date() } }); res.json({ items, fetchedAt: saved.fetchedAt, cached: false }); } catch (error) { res.status(502).json({ message: connectionMessage(error) }); } };
+export const getBrand = async (req: AuthRequest, res: Response) => { const setting = await config(); const code = String(req.params.code || '').trim(); if (!/^[A-Za-z0-9_-]{1,100}$/.test(code)) return res.status(400).json({ message: 'Invalid brand code.' }); try { const { data } = await apiRequest(setting, '/API/v1/getbrands', { BrandProductCode: code }); res.json({ data: Array.isArray(data) ? data[0] || null : data }); } catch (error) { res.status(502).json({ message: connectionMessage(error) }); } };
+export const getStock = async (req: AuthRequest, res: Response) => { const setting = await config(); const code = String(req.body?.brandProductCode || '').trim(); const denomination = Number(req.body?.denomination); if (!/^[A-Za-z0-9_-]{1,100}$/.test(code) || !Number.isFinite(denomination) || denomination <= 0) return res.status(400).json({ message: 'Enter a valid brand code and denomination.' }); try { const { data } = await apiRequest(setting, '/API/v1/getstock', { payload: encryptPayload({ BrandProductCode: code, Denomination: String(denomination) }, setting) }); res.json({ data }); } catch (error) { res.status(502).json({ message: connectionMessage(error) }); } };
+export const getStoreList = async (req: AuthRequest, res: Response) => { const setting = await config(); const code = String(req.query.brandProductCode || '').trim(); if (code && !/^[A-Za-z0-9_-]{1,100}$/.test(code)) return res.status(400).json({ message: 'Invalid brand code.' }); try { const { data } = await apiRequest(setting, '/API/v1/getstorelist', { BrandProductCode: code, shop: '' }, false); res.json({ data: data || [] }); } catch (error) { res.status(502).json({ message: connectionMessage(error) }); } };
+
+export const createOrder = async (req: AuthRequest, res: Response) => {
+  const setting = await config(); const body = req.body || {}; const brandProductCode = String(body.brandProductCode || '').trim(); const denomination = Number(body.denomination); const quantity = Number(body.quantity); const externalOrderId = String(body.externalOrderId || '').trim(); const recipientName = String(body.recipientName || '').trim(); const recipientEmail = String(body.recipientEmail || '').trim().toLowerCase(); const recipientMobile = String(body.recipientMobile || '').replace(/\D/g, ''); const deliveryMessage = String(body.deliveryMessage || '').trim(); const sendEmail = body.sendEmail === true;
+  if (!configured(setting)) return res.status(400).json({ message: 'Enable and configure GYFTR before issuing a voucher.' });
+  if (body.confirmIssue !== true) return res.status(400).json({ message: 'Confirm the voucher issue before submitting. This action can create a chargeable voucher.' });
+  if (!/^[A-Za-z0-9_-]{1,100}$/.test(brandProductCode) || !/^[A-Za-z0-9._-]{1,50}$/.test(externalOrderId) || !Number.isFinite(denomination) || denomination <= 0 || !Number.isInteger(quantity) || quantity < 1 || quantity > 10) return res.status(400).json({ message: 'Enter a valid brand, denomination, quantity (1-10), and external order ID.' });
+  if ((recipientName && recipientName.length > 150) || (recipientEmail && (!emailPattern.test(recipientEmail) || recipientEmail.length > 254)) || (recipientMobile && !/^\d{10,15}$/.test(recipientMobile)) || deliveryMessage.length > 500 || (sendEmail && (!recipientName || !recipientEmail))) return res.status(400).json({ message: 'Enter a valid recipient name and email for email delivery. Mobile number must contain 10 to 15 digits.' });
+  const payload = { BrandProductCode: brandProductCode, Denomination: String(denomination), Quantity: quantity, ExternalOrderId: externalOrderId };
+  const existing = await (prisma as any).vouchagramOrder.findUnique({ where: { externalOrderId } });
+  if (existing) {
+    const identical = existing.brandProductCode === brandProductCode && Number(existing.denomination) === denomination && existing.quantity === quantity;
+    if (!identical || existing.status !== 'PENDING') return res.status(409).json({ message: 'This external order ID already exists. Use Check status instead of creating another voucher.', order: safeOrder(existing) });
+    try {
+      const { data, attempts } = await pullVoucherWithRetry(setting, payload, async attempt => { await (prisma as any).vouchagramOrder.update({ where: { id: existing.id }, data: { retryCount: existing.retryCount + attempt } }); });
+      let updated = await (prisma as any).vouchagramOrder.update({ where: { id: existing.id }, data: { status: statusFrom(data), voucherGuid: voucherGuid(data) || existing.voucherGuid, voucherData: vouchersFrom(data), providerResponse: data, errorCode: data?.ErrorCode || null, errorMessage: data?.ErrorMessage || null, retryCount: existing.retryCount + attempts - 1 } });
+      if (sendEmail && canDeliverByEmail(updated)) { try { updated = await sendVoucherEmail(updated.id); } catch { /* The issued voucher remains available for resend from Voucher Orders. */ } }
+      return res.status(200).json({ order: safeOrder(updated), message: 'The pending order was retried using the same Vouchagram payload.' });
+    } catch (error) { return res.status(502).json({ message: connectionMessage(error) }); }
+  }
+  const began = Date.now();
+  try {
+    // Record the intent before calling the chargeable provider. If the request times out,
+    // the same external order ID remains available for safe status reconciliation.
+    let saved = await (prisma as any).vouchagramOrder.create({ data: { externalOrderId, brandProductCode, brandName: body.brandName ? String(body.brandName).slice(0, 300) : null, denomination, quantity, status: 'PENDING', recipientName: recipientName || null, recipientEmail: recipientEmail || null, recipientMobile: recipientMobile || null, deliveryMessage: deliveryMessage || null, emailStatus: sendEmail ? 'PENDING' : 'NOT_REQUESTED', createdById: req.user?.id, retentionUntil: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000) } });
+    const { response, data, attempts } = await pullVoucherWithRetry(setting, payload, async attempt => { await (prisma as any).vouchagramOrder.update({ where: { id: saved.id }, data: { retryCount: attempt } }); });
+    saved = await (prisma as any).vouchagramOrder.update({ where: { id: saved.id }, data: { status: statusFrom(data), voucherGuid: voucherGuid(data) || null, voucherData: vouchersFrom(data), providerResponse: data, errorCode: data?.ErrorCode || null, errorMessage: data?.ErrorMessage || null, retryCount: attempts - 1 } });
+    let deliveryMessageResult = sendEmail ? 'Voucher issued. Email delivery is pending.' : 'Voucher issued.';
+    if (sendEmail && canDeliverByEmail(saved)) {
+      try { saved = await sendVoucherEmail(saved.id); deliveryMessageResult = 'Voucher issued and email sent.'; }
+      catch (error) { deliveryMessageResult = error instanceof Error ? error.message : 'Voucher was issued, but email delivery failed.'; }
+    }
+    await writeLog(req, 'Pull voucher', setting, { ok: true, httpStatus: response.status, responseTimeMs: Date.now() - began, message: 'Voucher issued' });
+    res.status(201).json({ order: safeOrder(saved), message: deliveryMessageResult });
+  } catch (error) { const result = { ok: false, responseTimeMs: Date.now() - began, message: connectionMessage(error) }; await writeLog(req, 'Pull voucher', setting, result); res.status(502).json(result); }
+};
+
+export const checkStatus = async (req: AuthRequest, res: Response) => { const setting = await config(); const externalOrderId = String(req.params.externalOrderId || '').trim(); const order = await (prisma as any).vouchagramOrder.findUnique({ where: { externalOrderId } }); if (!order) return res.status(404).json({ message: 'Voucher order not found.' }); try { const { data } = await apiRequest(setting, '/API/v1/pullvoucher/checkstatus', { payload: encryptPayload({ sv_ex_order_id: externalOrderId }, setting) }); const errorCode = data?.ErrorCode || data?.errorCode || null; const refundEligible = errorCode === 'ER031'; const updated = await (prisma as any).vouchagramOrder.update({ where: { id: order.id }, data: { status: refundEligible ? 'REFUND_ELIGIBLE' : statusFrom(data), voucherGuid: voucherGuid(data) || order.voucherGuid, voucherData: vouchersFrom(data), statusResponse: data, errorCode, errorMessage: data?.ErrorMessage || data?.errorMessage || null } }); res.json({ order: safeOrder(updated), message: refundEligible ? 'GYFTR returned ER031: voucher not generated. This order is eligible for GN refund processing.' : 'Voucher status updated.' }); } catch (error) { res.status(502).json({ message: connectionMessage(error) }); } };
+export const getVoucherDetails = async (req: AuthRequest, res: Response) => { try { const order = await (prisma as any).vouchagramOrder.findUnique({ where: { id: String(req.params.id || '') } }); if (!order) return res.status(404).json({ message: 'Voucher order not found.' }); const voucher = voucherDetails(order); if (!voucher?.code) return res.status(409).json({ message: 'Voucher details are not available yet. Check the order status first.' }); res.json({ order: safeOrder(order), voucher }); } catch { res.status(500).json({ message: 'Unable to load voucher details.' }); } };
+export const resendVoucherEmail = async (req: AuthRequest, res: Response) => { try { const saved = await sendVoucherEmail(String(req.params.id || '')); res.json({ order: safeOrder(saved), message: 'Voucher email has been sent.' }); } catch (error) { res.status(502).json({ message: error instanceof Error ? error.message : 'Unable to send voucher email.' }); } };
+export const getOrders = async (_: AuthRequest, res: Response) => { try { const items = await (prisma as any).vouchagramOrder.findMany({ take: 100, orderBy: { createdAt: 'desc' } }); res.json({ items: items.map(safeOrder) }); } catch { res.status(500).json({ message: 'Unable to load voucher orders.' }); } };

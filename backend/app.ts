@@ -19,6 +19,7 @@ import analyticsRoutes from "./routes/analyticsRoutes";
 import landingOfferRoutes from "./routes/landingOfferRoutes";
 import merchantSearchRoutes from "./routes/merchantSearchRoutes";
 import lakeeshopRoutes from "./routes/lakeeshopRoutes";
+import vouchagramRoutes from "./routes/vouchagramRoutes";
 import { requireEntityOwner } from "./middleware/entityPermissions";
 import { adminModuleAccess } from "./middleware/adminModuleAccess";
 import websiteRoutes from "./routes/websiteRoutes";
@@ -87,6 +88,7 @@ app.use(
 );
 
 app.use("/api/lakeeshop", lakeeshopRoutes);
+app.use("/api/vouchagram", vouchagramRoutes);
 
 app.get("/", (_, res) => {
   res.json({
