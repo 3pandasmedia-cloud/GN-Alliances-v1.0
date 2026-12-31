@@ -14,6 +14,7 @@ export default function SettingsPanel({ setting, setSetting, status, logs }: Pro
   const [uploadingLogo, setUploadingLogo] = useState(false);
   const [logoError, setLogoError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
   const [notice, setNotice] = useState("");
   const [saveOk, setSaveOk] = useState(false);
   const savingRef = useRef(false);
@@ -37,6 +38,19 @@ export default function SettingsPanel({ setting, setSetting, status, logs }: Pro
       setSaveOk(true); setNotice("Settings saved successfully."); void refreshActivity().catch(() => undefined);
     } catch (error) { setSaveOk(false); setNotice(error instanceof Error ? error.message : "Unable to save settings."); }
     finally { savingRef.current = false; setSaving(false); }
+  };
+  const testConnection = async () => {
+    setTesting(true); setNotice("");
+    try {
+      const response = await authFetch("/lakeeshop/test/authentication", { method: "POST" });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || "Lakeeshop connection test failed.");
+      setSaveOk(true); setNotice(data.message || "Lakeeshop connection is working.");
+      await refreshActivity();
+    } catch (error) {
+      setSaveOk(false); setNotice(error instanceof Error ? error.message : "Lakeeshop connection test failed.");
+      await refreshActivity();
+    } finally { setTesting(false); }
   };
   const edit = (key: string, value: unknown) => setSetting({ ...setting, [key]: value });
   const uploadLogo = async (file?: File) => {
@@ -81,7 +95,7 @@ export default function SettingsPanel({ setting, setSetting, status, logs }: Pro
         </fieldset>
       </section>
       <EndpointSettings endpoints={setting.endpoints} onChange={endpoints => edit("endpoints", endpoints)}/>
-      <div className={styles.saveBar}>{notice && <p role="status" className={saveOk ? styles.successText : styles.errorText}>{notice}</p>}<button type="submit" disabled={saving || uploadingLogo} className={styles.save}><Save size={17}/>{saving ? "Saving..." : "Save settings"}</button></div>
+      <div className={styles.saveBar}>{notice && <p role="status" className={saveOk ? styles.successText : styles.errorText}>{notice}</p>}<button type="button" disabled={saving || uploadingLogo || testing} onClick={() => void testConnection()} className={styles.testButton}><Wifi size={16} className={testing ? styles.spin : undefined}/>{testing ? "Testing connection..." : "Test connection"}</button><button type="submit" disabled={saving || uploadingLogo || testing} className={styles.save}><Save size={17}/>{saving ? "Saving..." : "Save settings"}</button></div>
     </form>
     <section className={styles.panel}><div className={styles.sectionHeader}><div><h2>Recent API activity</h2><p>Results from your latest requests and tests.</p></div></div><div className={styles.tableWrap}><table className={styles.table}><thead><tr><th>Time</th><th>API</th><th>Result</th><th>HTTP</th><th>Message</th></tr></thead><tbody>{activity.length ? activity.map((item: any) => <tr key={item.id}><td>{new Date(item.createdAt).toLocaleString()}</td><td>{item.apiName}</td><td><span className={item.status === "SUCCESS" ? styles.successText : styles.errorText}>{item.status}</span></td><td>{item.httpStatus ?? "-"}</td><td>{item.httpStatus === 200 && item.status === "SUCCESS" ? "API Working" : item.message}</td></tr>) : <tr><td colSpan={5}>No API activity recorded yet.</td></tr>}</tbody></table></div></section>
   </div>;
